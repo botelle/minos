@@ -1,0 +1,35 @@
+name: Minos
+options:
+  bundleIdPrefix: org.botelle
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  Minos:
+    type: application
+    platform: iOS
+    sources: [Minos]
+    info:
+      path: Minos/Info.plist
+      properties:
+        CFBundleDisplayName: Minos
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        # Users can point the app at self-hosted Gitea/Forgejo servers that only
+        # speak plain http on a LAN. App Review justification: user-configured servers.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    entitlements:
+      path: Minos/Minos.entitlements
+      properties:
+        aps-environment: production   # TestFlight/App Store use the production APNs env
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.botelle.minos
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: TM63PG5C3F
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "1.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

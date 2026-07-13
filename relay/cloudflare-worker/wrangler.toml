@@ -1,0 +1,10 @@
+name = "minos-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Set secrets after deploying:
+#   wrangler secret put WEBHOOK_SECRET
+#   wrangler secret put DEVICE_TOKENS
+# Optional plain var:
+# [vars]
+# GATEWAY_URL = "https://minos.botelle.org/api/push"

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#1f4e5f"/>
+  <!-- balance scales: minos judges the PRs -->
+  <g stroke="#f7f6f3" stroke-width="34" stroke-linecap="round" fill="none">
+    <line x1="512" y1="200" x2="512" y2="740"/>
+    <line x1="252" y1="320" x2="772" y2="320"/>
+    <line x1="252" y1="320" x2="172" y2="520"/>
+    <line x1="252" y1="320" x2="332" y2="520"/>
+    <line x1="772" y1="320" x2="692" y2="520"/>
+    <line x1="772" y1="320" x2="852" y2="520"/>
+    <line x1="380" y1="820" x2="644" y2="820"/>
+  </g>
+  <path d="M172 520 a80 80 0 0 0 160 0 z" fill="#f7f6f3"/>
+  <path d="M692 520 a80 80 0 0 0 160 0 z" fill="#f7f6f3"/>
+  <circle cx="512" cy="200" r="34" fill="#f7f6f3"/>
+  <!-- green check on the left pan: approved -->
+  <path d="M215 545 l28 30 52 -55" stroke="#3fb950" stroke-width="22"
+        stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
