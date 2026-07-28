@@ -1,4 +1,4 @@
-# minos PR-proxy (rootless podman on iris).
+# minos PR-proxy (rootless podman).
 # Build: podman build -t minos -f Containerfile .
 FROM docker.io/library/python:3.13-slim
 WORKDIR /app

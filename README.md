@@ -56,6 +56,27 @@ hits cryptographic auth. Publish it through whatever gate you trust; the app
 sends Cloudflare Access service-token headers if you configure them in
 Settings → Custom proxy.
 
+### Merge train autopilot
+
+When a base branch's protection rule requires branches to be up to date
+before merging, merging PR 1 of a stack outdates PRs 2‑N — each then needs a
+manual "update branch", a CI wait, and a merge retry. Set
+`AUTO_UPDATE_TRAIN=true` and the proxy does that legwork: after every merge
+it updates each other open PR targeting the same base, watches its CI, and
+sends a push (same channel as new-PR notifications) once it's green or if it
+fails. It also catches Forgejo's own "branch is out of date" merge rejection
+and drives that one PR the same way instead of just returning an error. Off
+by default.
+
+### Stacked PRs
+
+Forgejo only retargets a stacked PR onto its grandparent branch when the
+merged PR's base branch is deleted — otherwise every sibling PR is left
+pointing at a branch that no longer exists. Set `DELETE_BRANCH_ON_MERGE=true`
+to have the proxy ask Forgejo to delete the head branch on merge (skipped for
+forks, whose branches aren't ours to delete), so a stack of PRs retargets
+automatically instead of needing a manual rebase per PR. Off by default.
+
 ## Push notifications
 
 Point a repository webhook at one of the `relay/` templates (or the proxy's

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import os
 import time
 
@@ -20,7 +21,9 @@ import httpx
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-FORGEJO_URL = os.environ.get("FORGEJO_URL", "http://studio.botelle.org:3001").rstrip("/")
+log = logging.getLogger("minos")
+
+FORGEJO_URL = os.environ.get("FORGEJO_URL", "http://localhost:3000").rstrip("/")
 FORGEJO_TOKEN = os.environ["FORGEJO_TOKEN"]          # scoped: read/write:repository on these repos
 REPOS = [r.strip() for r in os.environ.get("REPOS", "").split(",") if r.strip()]
 ALLOWED_EMAILS = {e.strip().lower() for e in
@@ -32,6 +35,22 @@ ALLOWED_SERVICE_SUBJECTS = {s.strip().lower() for s in
                             if s.strip()}
 MERGE_METHOD = os.environ.get("MERGE_METHOD", "merge")          # merge | squash | rebase
 MAX_DIFF_BYTES = int(os.environ.get("MAX_DIFF_BYTES", str(300 * 1024)))
+
+
+def _env_bool(name: str, default: str = "false") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes")
+
+
+# Forgejo only retargets a stacked PR onto its grandparent when the merged
+# base branch is deleted — off by default so existing deployments keep
+# today's behavior (branches survive the merge).
+DELETE_BRANCH_ON_MERGE = _env_bool("DELETE_BRANCH_ON_MERGE")
+
+# After a merge, auto-update+watch+notify every other open PR on the same
+# base branch, and do the same one-off when Forgejo itself refuses a merge
+# for being out of date. Off by default — this is the busy end of a merge
+# train, not something to turn on silently.
+AUTO_UPDATE_TRAIN = _env_bool("AUTO_UPDATE_TRAIN")
 
 # Optional strict mode: verify the Cloudflare Access JWT, not just the header.
 CF_TEAM_DOMAIN = os.environ.get("CF_TEAM_DOMAIN", "")            # e.g. botelle.cloudflareaccess.com
@@ -99,17 +118,24 @@ def _devices_db():
         con.commit()
     except sqlite3.OperationalError:
         pass
+    try:  # 'apns' = iOS device token; 'up' = Android UnifiedPush endpoint URL
+        con.execute("ALTER TABLE devices ADD COLUMN kind TEXT DEFAULT 'apns'")
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
     return con
 
 
-def _tokens_for(source: str) -> list[str]:
+def _tokens_for(source: str) -> list[tuple[str, str]]:
+    """(token-or-endpoint, kind) for every device subscribed to `source`."""
     con = _devices_db()
     rows = con.execute(
-        "SELECT token FROM devices WHERE ',' || COALESCE(sources, 'forgejo') || ',' LIKE ?",
+        "SELECT token, COALESCE(kind, 'apns') FROM devices "
+        "WHERE ',' || COALESCE(sources, 'forgejo') || ',' LIKE ?",
         (f"%,{source},%",),
     ).fetchall()
     con.close()
-    return [r[0] for r in rows]
+    return [(r[0], r[1]) for r in rows]
 
 
 _apns_jwt_cache: dict = {"jwt": None, "at": 0.0}
@@ -157,20 +183,78 @@ async def _send_apns(device_token: str, title: str, body: str, url: str = "") ->
     return last
 
 
+async def _send_up(endpoint: str, title: str, body: str, url: str = "") -> int:
+    """POST one message to a UnifiedPush endpoint (the user's own distributor —
+    e.g. their ntfy server). No keys, no middleman: just HTTP. Returns status."""
+    import json as _json
+    payload = _json.dumps({"title": title, "body": body, "url": url})
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.post(endpoint, content=payload.encode(),
+                         headers={"Content-Type": "application/json"})
+        return r.status_code
+
+
+def _drop_device(token: str):
+    """Forget a device whose endpoint is gone (UP distributor said 404/410)."""
+    con = _devices_db()
+    con.execute("DELETE FROM devices WHERE token = ?", (token,))
+    con.commit()
+    con.close()
+
+
+async def _push_all(source: str, title: str, body: str, url: str) -> tuple[int, int]:
+    """Fan one alert out to every device subscribed to `source`; (sent, total)."""
+    devices = _tokens_for(source)
+    sent = 0
+    for token, kind in devices:
+        try:
+            if kind == "up":
+                code = await _send_up(token, title, body, url)
+                if code in (404, 410):
+                    _drop_device(token)
+                if 200 <= code < 300:
+                    sent += 1
+            else:
+                if await _send_apns(token, title, body, url) == 200:
+                    sent += 1
+        except Exception:
+            pass
+    return sent, len(devices)
+
+
 @app.post("/api/devices")
 async def register_device(request: Request):
-    """iOS registers its APNs device token here (gated like everything else)."""
+    """iOS registers its APNs device token here; Android registers its
+    UnifiedPush endpoint URL (gated like everything else)."""
     user = require_user(request)
     body = await request.json()
     token = (body.get("token") or "").strip()
+    endpoint = (body.get("endpoint") or "").strip()
+    kind = "apns"
+    if endpoint:
+        if not endpoint.startswith("https://") or len(endpoint) > 512:
+            raise HTTPException(400, "endpoint must be a https URL")
+        token, kind = endpoint, "up"
     if not token:
-        raise HTTPException(400, "missing token")
+        raise HTTPException(400, "missing token or endpoint")
     sources = (body.get("sources") or "forgejo").strip() or "forgejo"
     con = _devices_db()
-    con.execute("INSERT OR REPLACE INTO devices(user, token, sources) VALUES(?, ?, ?)",
-                (user, token, sources))
+    con.execute("INSERT OR REPLACE INTO devices(user, token, sources, kind) VALUES(?, ?, ?, ?)",
+                (user, token, sources, kind))
     con.commit()
     con.close()
+    return {"ok": True}
+
+
+@app.delete("/api/devices")
+async def unregister_device(request: Request):
+    """Android unregisters its UnifiedPush endpoint when push is turned off."""
+    require_user(request)
+    body = await request.json()
+    token = (body.get("token") or body.get("endpoint") or "").strip()
+    if not token:
+        raise HTTPException(400, "missing token or endpoint")
+    _drop_device(token)
     return {"ok": True}
 
 
@@ -200,18 +284,11 @@ async def forgejo_webhook(request: Request):
     num = pr.get("number")
     title = pr.get("title", "")
     author = (pr.get("user") or {}).get("login", "?")
-    tokens = _tokens_for("forgejo")
-    sent = 0
-    for t in tokens:
-        try:
-            code = await _send_apns(
-                t, f"New PR · {repo}", f"#{num} {title} — by {author}", f"minos://pr/{repo}/{num}"
-            )
-            if code == 200:
-                sent += 1
-        except Exception:
-            pass
-    return {"opened": f"{repo}#{num}", "pushed": sent, "devices": len(tokens)}
+    sent, total = await _push_all(
+        "forgejo", f"New PR · {repo}", f"#{num} {title} — by {author}",
+        f"minos://pr/{repo}/{num}",
+    )
+    return {"opened": f"{repo}#{num}", "pushed": sent, "devices": total}
 
 
 @app.post("/webhook/github")
@@ -247,19 +324,11 @@ async def github_webhook(request: Request):
     num = pr.get("number")
     title = pr.get("title", "")
     author = (pr.get("user") or {}).get("login", "?")
-    tokens = _tokens_for("github")
-    sent = 0
-    for t in tokens:
-        try:
-            code = await _send_apns(
-                t, f"New PR · {repo}", f"#{num} {title} — by {author}",
-                f"minos://pr/{repo}/{num}?src=github",
-            )
-            if code == 200:
-                sent += 1
-        except Exception:
-            pass
-    return {"opened": f"{repo}#{num}", "pushed": sent, "devices": len(tokens)}
+    sent, total = await _push_all(
+        "github", f"New PR · {repo}", f"#{num} {title} — by {author}",
+        f"minos://pr/{repo}/{num}?src=github",
+    )
+    return {"opened": f"{repo}#{num}", "pushed": sent, "devices": total}
 
 
 _push_rate: dict = {}           # device token -> recent send timestamps
@@ -372,6 +441,117 @@ def merge_block_reason(state: str, pr: dict) -> str:
     if pr.get("mergeable") is False:
         return "has conflicts"
     return ""
+
+
+def merge_payload(pr: dict, full: str) -> dict:
+    """Merge request body — adds delete_branch_after_merge when opted in, but
+    never for a fork's branch (that's the head repo's to keep, not ours)."""
+    payload = {"Do": MERGE_METHOD}
+    if DELETE_BRANCH_ON_MERGE:
+        head_repo = (pr.get("head") or {}).get("repo") or {}
+        if head_repo.get("full_name") == full:
+            payload["delete_branch_after_merge"] = True
+    return payload
+
+
+# ── Merge train autopilot ──
+# Forgejo's own error text for "branch protection requires branches to be up
+# to date" (services/pull/merge.go: ErrDisallowedToMerge{Reason: "The head
+# branch is behind the base branch"}, surfaced as HTTP 405 "not allowed to
+# merge [reason: The head branch is behind the base branch]"). Match on the
+# reason text, not just the 405 — that status is shared with transient
+# "recomputing mergeability" failures the existing retry loop already covers.
+OUTDATED_BRANCH_MARKER = "behind the base branch"
+
+# Guards one PR against being update+watch-driven twice at once — a fan-out
+# from train_step racing a user's own retried merge is what corrupted two PR
+# records during today's merge train.
+_train_inflight: set[str] = set()
+
+
+def _is_outdated_branch_error(resp: httpx.Response) -> bool:
+    if resp.status_code not in (405, 409):
+        return False
+    try:
+        return OUTDATED_BRANCH_MARKER in (resp.json() or {}).get("message", "")
+    except Exception:
+        return False
+
+
+async def _update_and_watch(full: str, num: int) -> None:
+    """Update one PR's branch against its base, then poll CI and push when
+    it's green (or failed). Shared by train_step's fan-out and the
+    outdated-merge recovery path — never call it directly from two places
+    for the same PR at once, hence the in-flight guard."""
+    key = f"{full}#{num}"
+    if key in _train_inflight:
+        return
+    _train_inflight.add(key)
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}", headers=_AUTH)
+            if r.status_code != 200 or r.json().get("state") != "open":
+                return
+            ur = await client.post(
+                f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}/update",
+                headers=_AUTH, params={"style": "merge"})
+            if 400 <= ur.status_code < 500:
+                try:
+                    detail = (ur.json() or {}).get("message", "")
+                except Exception:
+                    detail = ""
+                if "up to date" not in detail.lower() and "up-to-date" not in detail.lower():
+                    log.warning("train update failed for %s: %s %s", key, ur.status_code, detail)
+                    return
+            elif ur.status_code >= 500:
+                log.warning("train update failed for %s: %s", key, ur.status_code)
+                return
+
+            deadline = time.time() + 30 * 60
+            while time.time() < deadline:
+                await asyncio.sleep(30)
+                pr_r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}", headers=_AUTH)
+                if pr_r.status_code != 200:
+                    continue
+                cur = pr_r.json()
+                if cur.get("state") != "open":
+                    return  # user merged/closed it while we watched — nothing to report
+                sha = (cur.get("head") or {}).get("sha", "")
+                if not sha:
+                    continue
+                state = await ci_state(client, full, sha)
+                title = (cur.get("title") or "")[:60]
+                if state == "success":
+                    await _push_all("forgejo", f"Ready to merge · {full}", f"#{num} {title}",
+                                    f"minos://pr/{full}/{num}")
+                    return
+                if state in ("failure", "error"):
+                    await _push_all("forgejo", f"CI failed · {full}", f"#{num} {title} — after branch update",
+                                    f"minos://pr/{full}/{num}")
+                    return
+            log.info("train watch timed out for %s", key)
+    except Exception:
+        log.exception("train watch failed for %s", key)
+    finally:
+        _train_inflight.discard(key)
+
+
+async def train_step(full: str, base_ref: str) -> None:
+    """After a merge onto base_ref, nudge every open PR stacked on it — the
+    manual update+CI-wait+retry a merge train otherwise needs per sibling PR.
+    Fire-and-forget: never let this raise into the caller."""
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls",
+                                 headers=_AUTH, params={"state": "open", "limit": 50})
+            if r.status_code != 200:
+                log.warning("train_step: listing PRs for %s failed (%s)", full, r.status_code)
+                return
+            nums = [p["number"] for p in r.json() if (p.get("base") or {}).get("ref") == base_ref]
+        for n in nums:
+            asyncio.create_task(_update_and_watch(full, n))
+    except Exception:
+        log.exception("train_step failed for %s@%s", full, base_ref)
 
 
 def parse_diff_files(diff: str) -> list[dict]:
@@ -641,8 +821,17 @@ async def pr_merge(owner: str, repo: str, num: int, request: Request,
                 f"/pr/{full}/{num}?msg=Refused:+{reason.replace(' ', '+')}",
                 status_code=303)
         r = await client.post(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}/merge",
-                              headers=_AUTH, json={"Do": MERGE_METHOD})
-    msg = "Merged" if r.status_code in (200, 201) else f"Merge+failed+({r.status_code})"
+                              headers=_AUTH, json=merge_payload(pr, full))
+    from urllib.parse import quote
+    if r.status_code in (200, 201):
+        if AUTO_UPDATE_TRAIN:
+            asyncio.create_task(train_step(full, (pr.get("base") or {}).get("ref", "")))
+        msg = "Merged"
+    elif AUTO_UPDATE_TRAIN and _is_outdated_branch_error(r):
+        asyncio.create_task(_update_and_watch(full, num))
+        msg = quote("branch was outdated — auto-updating; you'll get a push when it's ready")
+    else:
+        msg = f"Merge+failed+({r.status_code})"
     return RedirectResponse(f"/pr/{full}/{num}?msg={msg}", status_code=303)
 
 
@@ -765,16 +954,20 @@ async def api_merge(owner: str, repo: str, num: int, request: Request):
             return {"ok": False, "detail": f"refused: {reason}"}
         # Right after an approval Forgejo often answers 405 "Please try again
         # later" while it recomputes mergeability — retry briefly before failing.
-        import asyncio
-
         for attempt in range(4):
             r = await client.post(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}/merge",
-                                  headers=_AUTH, json={"Do": MERGE_METHOD})
+                                  headers=_AUTH, json=merge_payload(pr, full))
             if r.status_code != 405 or attempt == 3:
                 break
             await asyncio.sleep(1.5)
     if r.status_code in (200, 201):
+        if AUTO_UPDATE_TRAIN:
+            asyncio.create_task(train_step(full, (pr.get("base") or {}).get("ref", "")))
         return {"ok": True}
+    if AUTO_UPDATE_TRAIN and _is_outdated_branch_error(r):
+        asyncio.create_task(_update_and_watch(full, num))
+        return {"ok": False,
+                "detail": "branch was outdated — auto-updating; you'll get a push when it's ready"}
     try:
         detail = (r.json() or {}).get("message") or f"Forgejo said {r.status_code}"
     except Exception:
