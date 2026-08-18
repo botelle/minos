@@ -468,6 +468,9 @@ OUTDATED_BRANCH_MARKER = "behind the base branch"
 # records during today's merge train.
 _train_inflight: set[str] = set()
 
+# (repo@branch) -> (fetched_at, protection rule). See base_protection().
+_protection_cache: dict[str, tuple[float, dict]] = {}
+
 
 def _is_outdated_branch_error(resp: httpx.Response) -> bool:
     if resp.status_code not in (405, 409):
@@ -476,6 +479,98 @@ def _is_outdated_branch_error(resp: httpx.Response) -> bool:
         return OUTDATED_BRANCH_MARKER in (resp.json() or {}).get("message", "")
     except Exception:
         return False
+
+
+async def base_protection(client: httpx.AsyncClient, full: str, base_ref: str) -> dict:
+    """Branch-protection rule for a base branch, or {} when there is none/unreadable.
+
+    Cached per (repo, branch) for a minute — the merge train asks about the same
+    base once per open PR, and this must never become the slow part of a merge.
+    """
+    key = f"{full}@{base_ref}"
+    hit = _protection_cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    try:
+        r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/branch_protections/{base_ref}",
+                             headers=_AUTH)
+        rule = r.json() if r.status_code == 200 else {}
+        rule = rule if isinstance(rule, dict) else {}
+    except Exception:
+        rule = {}
+    _protection_cache[key] = (time.time(), rule)
+    return rule
+
+
+def update_would_hurt(rule: dict) -> str:
+    """Why a proactive branch update is a bad idea under this rule, or ''.
+
+    Updating a PR branch writes a new head commit. When the base branch does NOT
+    require up-to-date branches, that commit buys nothing; and when the rule
+    dismisses stale approvals, it actively destroys the approvals the PR already
+    had — so the "helpful" update leaves the PR further from mergeable than it
+    started, and the next merge onto the base does it again. That loop is the bug
+    this guard exists to prevent (botelle/sniff, 2026-08-18: every merge to main
+    re-updated and re-dismissed every open PR).
+    """
+    if not rule:
+        return ""
+    if rule.get("dismiss_stale_approvals") and not rule.get("block_on_outdated_branch"):
+        return "would dismiss approvals for nothing (base does not require up-to-date branches)"
+    if not rule.get("block_on_outdated_branch"):
+        return "base does not require up-to-date branches"
+    return ""
+
+
+async def commits_behind(client: httpx.AsyncClient, full: str, base_ref: str, head_sha: str) -> int | None:
+    """How many commits the head is behind its base (None if it can't be told)."""
+    if not head_sha:
+        return None
+    try:
+        r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/compare/{head_sha}...{base_ref}",
+                             headers=_AUTH)
+        if r.status_code != 200:
+            return None
+        return int((r.json() or {}).get("total_commits", 0))
+    except Exception:
+        return None
+
+
+async def approval_gap(client: httpx.AsyncClient, full: str, num: int, pr: dict) -> str:
+    """'' when approvals satisfy the base rule, else the reason a merge will be refused.
+
+    This is the answer to "why won't it merge?" that used to look like "the branch
+    must need updating": Forgejo refuses the merge for approvals, and nothing in the
+    UI said so. Latest review per user wins; a whitelist (when enabled) is applied,
+    so an approval from someone outside it doesn't count toward the total.
+    """
+    rule = await base_protection(client, full, (pr.get("base") or {}).get("ref", ""))
+    need = int(rule.get("required_approvals") or 0)
+    if need <= 0:
+        return ""
+    try:
+        r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}/reviews", headers=_AUTH)
+        reviews = r.json() if r.status_code == 200 else []
+    except Exception:
+        return ""            # never block on our own inability to read reviews
+    allow = (set(rule.get("approvals_whitelist_username") or [])
+             if rule.get("enable_approvals_whitelist") else None)
+    latest: dict[str, str] = {}
+    for rv in reviews if isinstance(reviews, list) else []:
+        if rv.get("stale"):
+            continue
+        who = ((rv.get("user") or {}).get("login") or "")
+        st = rv.get("state")
+        if who and st in ("APPROVED", "REQUEST_CHANGES"):
+            latest[who] = st
+    if "REQUEST_CHANGES" in latest.values():
+        return "changes requested"
+    approvers = [w for w, st in latest.items() if st == "APPROVED" and (allow is None or w in allow)]
+    if len(approvers) >= need:
+        return ""
+    waiting = sorted(allow - set(approvers)) if allow else []
+    tail = f" — waiting on {', '.join(waiting)}" if waiting else ""
+    return f"needs {need} approvals (has {len(approvers)}){tail}"
 
 
 async def _update_and_watch(full: str, num: int) -> None:
@@ -491,6 +586,13 @@ async def _update_and_watch(full: str, num: int) -> None:
         async with httpx.AsyncClient(timeout=25) as client:
             r = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}", headers=_AUTH)
             if r.status_code != 200 or r.json().get("state") != "open":
+                return
+            cur_pr = r.json()
+            base_ref = (cur_pr.get("base") or {}).get("ref", "")
+            head_sha = (cur_pr.get("head") or {}).get("sha", "")
+            behind = await commits_behind(client, full, base_ref, head_sha)
+            if behind == 0:
+                log.info("train: %s is already up to date — not updating", key)
                 return
             ur = await client.post(
                 f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}/update",
@@ -548,6 +650,12 @@ async def train_step(full: str, base_ref: str) -> None:
                 log.warning("train_step: listing PRs for %s failed (%s)", full, r.status_code)
                 return
             nums = [p["number"] for p in r.json() if (p.get("base") or {}).get("ref") == base_ref]
+            rule = await base_protection(client, full, base_ref)
+            harm = update_would_hurt(rule)
+            if harm and nums:
+                log.info("train_step: not updating %d PR(s) on %s@%s — %s",
+                         len(nums), full, base_ref, harm)
+                return
         for n in nums:
             asyncio.create_task(_update_and_watch(full, n))
     except Exception:
@@ -815,7 +923,7 @@ async def pr_merge(owner: str, repo: str, num: int, request: Request,
         state = await ci_state(client, full, sha) if sha else "unknown"
         # The rule that matters: never merge pending/failed CI, re-checked server-side.
         # ""/none = repo has no checks configured; that's allowed.
-        reason = merge_block_reason(state, pr)
+        reason = merge_block_reason(state, pr) or await approval_gap(client, full, num, pr)
         if reason:
             return RedirectResponse(
                 f"/pr/{full}/{num}?msg=Refused:+{reason.replace(' ', '+')}",
@@ -890,6 +998,8 @@ async def api_pr(owner: str, repo: str, num: int, request: Request):
         rd = await client.get(f"{FORGEJO_URL}/api/v1/repos/{full}/pulls/{num}.diff",
                               headers=_AUTH)
         diff = rd.text if rd.status_code == 200 else ""
+        # compute inside the client's lifetime — the dict below is built after it closes
+        blocked = merge_block_reason(state, pr) or await approval_gap(client, full, num, pr)
     truncated = False
     if len(diff.encode()) > MAX_DIFF_BYTES:
         diff = diff.encode()[:MAX_DIFF_BYTES].decode(errors="ignore")
@@ -900,7 +1010,8 @@ async def api_pr(owner: str, repo: str, num: int, request: Request):
         "base": (pr.get("base") or {}).get("ref", ""),
         "head": (pr.get("head") or {}).get("ref", ""),
         "ci": state, "mergeable": bool(pr.get("mergeable")),
-        "can_merge": not merge_block_reason(state, pr),
+        "blocked": blocked,
+        "can_merge": not blocked,
         "diff": diff, "diff_truncated": truncated,
         "files": parse_diff_files(diff),
     }
@@ -949,7 +1060,7 @@ async def api_merge(owner: str, repo: str, num: int, request: Request):
         pr = r.json()
         sha = (pr.get("head") or {}).get("sha", "")
         state = await ci_state(client, full, sha) if sha else "unknown"
-        reason = merge_block_reason(state, pr)
+        reason = merge_block_reason(state, pr) or await approval_gap(client, full, num, pr)
         if reason:
             return {"ok": False, "detail": f"refused: {reason}"}
         # Right after an approval Forgejo often answers 405 "Please try again
