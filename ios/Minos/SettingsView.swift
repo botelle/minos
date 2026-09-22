@@ -20,9 +20,11 @@ struct SettingsView: View {
     @State private var proxyId = UserDefaults.standard.string(forKey: "proxyClientId") ?? ""
     @State private var proxySecret = ""
     @State private var proxyBusy = false
-    @State private var proxySaved = APIClient.Keychain.load() != nil
+    @State private var proxySaved = APIClient.keychain.load() != nil
     @State private var proxyMsg: String?
     @State private var proxyMsgOK = false
+    @State private var syncKeychain = KeychainStore.syncEnabled
+    @State private var setupAvailable = DeviceSetup.available
     var onChange: () -> Void = {}
 
     private var connected: Bool { GitHubClient.shared.hasToken }
@@ -37,7 +39,7 @@ struct SettingsView: View {
                               systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Button("Remove token", role: .destructive) {
-                            GitHubClient.Keychain.delete()
+                            GitHubClient.keychain.delete()
                             UserDefaults.standard.removeObject(forKey: "githubLogin")
                             login = ""
                             statusText = "Token removed."
@@ -66,7 +68,7 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("The token is stored only in this phone's Keychain and sent only to api.github.com. Needs: Pull requests (R/W), Contents (R/W), Issues (R/W) on the repos above. No token? Public repositories work read-only.")
+                    Text("The token is stored in the Keychain and sent only to api.github.com. Needs: Pull requests (R/W), Contents (R/W), Issues (R/W) on the repos above. No token? Public repositories work read-only.")
                 }
 
                 Section {
@@ -80,7 +82,7 @@ struct SettingsView: View {
                               systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Button("Remove token", role: .destructive) {
-                            ForgejoClient.Keychain.delete()
+                            ForgejoClient.keychain.delete()
                             UserDefaults.standard.removeObject(forKey: "forgejoLogin")
                             fjLogin = ""
                             statusText = "Server token removed."
@@ -121,6 +123,7 @@ struct SettingsView: View {
                     }
                     .onChange(of: mergeMethod) { _, m in
                         UserDefaults.standard.set(m, forKey: "mergeMethod")
+                        DeviceSetup.push()
                     }
                 } header: {
                     Text("Merging")
@@ -158,7 +161,7 @@ struct SettingsView: View {
                         .disabled(proxyBusy
                                   || proxyURL.trimmingCharacters(in: .whitespaces).isEmpty)
                         Button("Remove proxy credentials", role: .destructive) {
-                            APIClient.Keychain.delete()
+                            APIClient.keychain.delete()
                             proxySaved = false
                             statusText = "Proxy credentials removed."
                             onChange()
@@ -193,6 +196,32 @@ struct SettingsView: View {
                     Text("For a git server on a private network: run a small minos proxy next to it, publish the proxy through a Cloudflare Tunnel, and gate it with an Access service token. Tap ? for the walkthrough.")
                 }
 
+                Section {
+                    Toggle("Sync with iCloud Keychain", isOn: $syncKeychain)
+                        .onChange(of: syncKeychain) { _, on in
+                            KeychainStore.syncEnabled = on
+                            if on { DeviceSetup.push() }
+                            setupAvailable = DeviceSetup.available
+                            statusText = on
+                                ? "Your tokens will appear on your other devices."
+                                : "Tokens removed from iCloud — other devices will ask for them again."
+                        }
+                    if syncKeychain && setupAvailable {
+                        Button("Restore setup from iCloud") {
+                            let changed = DeviceSetup.restore()
+                            reloadFromDefaults()
+                            statusText = changed
+                                ? "Restored servers and repositories from your other device."
+                                : "Nothing new to restore — this device is already up to date."
+                            onChange()
+                        }
+                    }
+                } header: {
+                    Text("Devices")
+                } footer: {
+                    Text("Tokens live in the Keychain. With sync on they ride iCloud Keychain — end-to-end encrypted, readable only on your devices — so a new phone or an iPad is already signed in. Turning it off removes them from iCloud and keeps them here only. Restore brings over your servers and repository lists; notifications stay per-device.")
+                }
+
                 if let s = statusText {
                     Section { Text(s).font(.callout) }
                 }
@@ -214,27 +243,43 @@ struct SettingsView: View {
         }
     }
 
+    /// A restore writes UserDefaults behind the form's back; pull the fields
+    /// back into line so the screen isn't showing stale text.
+    private func reloadFromDefaults() {
+        let d = UserDefaults.standard
+        repos = d.string(forKey: "githubRepos") ?? GitHubClient.defaultRepos
+        login = d.string(forKey: "githubLogin") ?? ""
+        fjServer = d.string(forKey: "forgejoBaseURL") ?? ""
+        fjRepos = d.string(forKey: "forgejoRepos") ?? ""
+        fjLogin = d.string(forKey: "forgejoLogin") ?? ""
+        proxyURL = d.string(forKey: "proxyBaseURL") ?? ""
+        proxyId = d.string(forKey: "proxyClientId") ?? ""
+        mergeMethod = d.string(forKey: "mergeMethod") ?? "merge"
+    }
+
     private func saveToken() async {
         busy = true
         defer { busy = false }
         let candidate = pat.trimmingCharacters(in: .whitespacesAndNewlines)
-        GitHubClient.Keychain.save(candidate)
+        GitHubClient.keychain.save(candidate)
         do {
             let who = try await GitHubClient.shared.validate()
             login = who
             UserDefaults.standard.set(who, forKey: "githubLogin")
+            DeviceSetup.push()
             statusText = "Token works — hello, \(who)."
             pat = ""
             saveRepos()
             onChange()
         } catch {
-            GitHubClient.Keychain.delete()
+            GitHubClient.keychain.delete()
             statusText = error.localizedDescription
         }
     }
 
     private func saveRepos() {
         UserDefaults.standard.set(repos, forKey: "githubRepos")
+        DeviceSetup.push()
         onChange()
     }
 
@@ -242,6 +287,7 @@ struct SettingsView: View {
         UserDefaults.standard.set(fjServer.trimmingCharacters(in: .whitespaces),
                                   forKey: "forgejoBaseURL")
         UserDefaults.standard.set(fjRepos, forKey: "forgejoRepos")
+        DeviceSetup.push()
         onChange()
     }
 
@@ -250,6 +296,7 @@ struct SettingsView: View {
                                   forKey: "proxyBaseURL")
         UserDefaults.standard.set(proxyId.trimmingCharacters(in: .whitespaces),
                                   forKey: "proxyClientId")
+        DeviceSetup.push()
         onChange()
     }
 
@@ -257,7 +304,7 @@ struct SettingsView: View {
         proxyBusy = true
         defer { proxyBusy = false }
         saveProxy()
-        APIClient.Keychain.save(proxySecret.trimmingCharacters(in: .whitespacesAndNewlines))
+        APIClient.keychain.save(proxySecret.trimmingCharacters(in: .whitespacesAndNewlines))
         do {
             try await APIClient.shared.validate()
             proxySaved = true
@@ -266,7 +313,7 @@ struct SettingsView: View {
             proxyMsgOK = true
             onChange()
         } catch {
-            APIClient.Keychain.delete()
+            APIClient.keychain.delete()
             proxyMsg = error.localizedDescription
             proxyMsgOK = false
         }
@@ -296,16 +343,17 @@ struct SettingsView: View {
         defer { fjBusy = false }
         saveForgejo()
         let candidate = fjPat.trimmingCharacters(in: .whitespacesAndNewlines)
-        ForgejoClient.Keychain.save(candidate)
+        ForgejoClient.keychain.save(candidate)
         do {
             let who = try await ForgejoClient.shared.validate()
             fjLogin = who
             UserDefaults.standard.set(who, forKey: "forgejoLogin")
+            DeviceSetup.push()
             statusText = "Server token works — hello, \(who)."
             fjPat = ""
             onChange()
         } catch {
-            ForgejoClient.Keychain.delete()
+            ForgejoClient.keychain.delete()
             statusText = error.localizedDescription
         }
     }
@@ -356,8 +404,8 @@ struct TokenHelpView: View {
 
     private var footer: String {
         kind == .proxy
-            ? "The client secret is stored only in this phone's Keychain and sent only to your proxy. Both Cloudflare's free tier and the proxy itself cost nothing to run."
-            : "The token is stored only in this phone's Keychain and sent only to the server it belongs to. You can revoke it on the server at any time."
+            ? "The client secret is stored in the Keychain and sent only to your proxy. Both Cloudflare's free tier and the proxy itself cost nothing to run."
+            : "The token is stored in the Keychain and sent only to the server it belongs to. You can revoke it on the server at any time."
     }
 
     var body: some View {

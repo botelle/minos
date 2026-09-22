@@ -98,33 +98,8 @@ enum APIError: LocalizedError {
 final class APIClient {
     static let shared = APIClient()
 
-    enum Keychain {
-        private static var query: [String: Any] {
-            [kSecClass as String: kSecClassGenericPassword,
-             kSecAttrService as String: "org.botelle.minos",
-             kSecAttrAccount as String: "proxy-access-secret"]
-        }
-
-        static func save(_ secret: String) {
-            SecItemDelete(query as CFDictionary)
-            var add = query
-            add[kSecValueData as String] = Data(secret.utf8)
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
-
-        static func load() -> String? {
-            var q = query
-            q[kSecReturnData as String] = true
-            q[kSecMatchLimit as String] = kSecMatchLimitOne
-            var out: AnyObject?
-            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-                  let data = out as? Data else { return nil }
-            return String(data: data, encoding: .utf8)
-        }
-
-        static func delete() { SecItemDelete(query as CFDictionary) }
-    }
+    /// The Access service-token secret. Syncs via iCloud Keychain — see KeychainStore.
+    static let keychain = KeychainStore.proxySecret
 
     var baseURL: URL? {
         guard var raw = UserDefaults.standard.string(forKey: "proxyBaseURL")?
@@ -140,7 +115,7 @@ final class APIClient {
         guard let base = baseURL else { throw APIError.notConfigured }
         var req = URLRequest(url: URL(string: base.absoluteString + "/" + path)!)
         let id = UserDefaults.standard.string(forKey: "proxyClientId") ?? ""
-        if !id.isEmpty, let secret = Keychain.load() {
+        if !id.isEmpty, let secret = Self.keychain.load() {
             // Cloudflare Access service-token auth: no interactive login, ever.
             req.setValue(id, forHTTPHeaderField: "CF-Access-Client-Id")
             req.setValue(secret, forHTTPHeaderField: "CF-Access-Client-Secret")

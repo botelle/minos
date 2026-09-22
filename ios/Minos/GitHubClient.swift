@@ -11,7 +11,7 @@ final class GitHubClient {
     /// A public demo repo with steady PR traffic — used by "Try a demo repository".
     static let demoRepo = "apple/swift-nio"
 
-    var hasToken: Bool { Keychain.load() != nil }
+    var hasToken: Bool { Self.keychain.load() != nil }
 
     /// The GitHub feed is active if there's anything to list. Without a token,
     /// public repos still work read-only (60 unauthenticated requests/hour).
@@ -25,33 +25,8 @@ final class GitHubClient {
 
     // MARK: - Keychain
 
-    enum Keychain {
-        private static var query: [String: Any] {
-            [kSecClass as String: kSecClassGenericPassword,
-             kSecAttrService as String: "org.botelle.minos",
-             kSecAttrAccount as String: "github-pat"]
-        }
-
-        static func save(_ pat: String) {
-            SecItemDelete(query as CFDictionary)
-            var add = query
-            add[kSecValueData as String] = Data(pat.utf8)
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
-
-        static func load() -> String? {
-            var q = query
-            q[kSecReturnData as String] = true
-            q[kSecMatchLimit as String] = kSecMatchLimitOne
-            var out: AnyObject?
-            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-                  let data = out as? Data else { return nil }
-            return String(data: data, encoding: .utf8)
-        }
-
-        static func delete() { SecItemDelete(query as CFDictionary) }
-    }
+    /// The GitHub PAT. Syncs via iCloud Keychain — see KeychainStore.
+    static let keychain = KeychainStore.githubPAT
 
     // MARK: - Requests
 
@@ -70,7 +45,7 @@ final class GitHubClient {
     }
 
     private func request(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> Data {
-        let pat = Keychain.load()
+        let pat = Self.keychain.load()
         if method != "GET" && pat == nil { throw GHError.noToken }
         var req = URLRequest(url: URL(string: "https://api.github.com\(path)")!)
         req.httpMethod = method

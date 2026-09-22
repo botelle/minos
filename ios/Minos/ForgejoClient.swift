@@ -6,7 +6,7 @@ import Security
 final class ForgejoClient {
     static let shared = ForgejoClient()
 
-    var hasToken: Bool { Keychain.load() != nil }
+    var hasToken: Bool { Self.keychain.load() != nil }
 
     /// Active when a server is set and there's anything to list. Public
     /// instances (e.g. codeberg.org) work read-only without a token.
@@ -28,33 +28,8 @@ final class ForgejoClient {
 
     // MARK: - Keychain
 
-    enum Keychain {
-        private static var query: [String: Any] {
-            [kSecClass as String: kSecClassGenericPassword,
-             kSecAttrService as String: "org.botelle.minos",
-             kSecAttrAccount as String: "forgejo-pat"]
-        }
-
-        static func save(_ pat: String) {
-            SecItemDelete(query as CFDictionary)
-            var add = query
-            add[kSecValueData as String] = Data(pat.utf8)
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
-
-        static func load() -> String? {
-            var q = query
-            q[kSecReturnData as String] = true
-            q[kSecMatchLimit as String] = kSecMatchLimitOne
-            var out: AnyObject?
-            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-                  let data = out as? Data else { return nil }
-            return String(data: data, encoding: .utf8)
-        }
-
-        static func delete() { SecItemDelete(query as CFDictionary) }
-    }
+    /// The server token. Syncs via iCloud Keychain — see KeychainStore.
+    static let keychain = KeychainStore.forgejoPAT
 
     // MARK: - Requests
 
@@ -83,7 +58,7 @@ final class ForgejoClient {
     private func request(_ method: String, _ path: String,
                          body: [String: Any]? = nil) async throws -> Data {
         guard let base = baseURL else { throw FJError.noServer }
-        let token = Keychain.load()
+        let token = Self.keychain.load()
         if method != "GET" && token == nil { throw FJError.noToken }
         var req = URLRequest(url: URL(string: base.absoluteString + "/api/v1" + path)!)
         req.httpMethod = method
